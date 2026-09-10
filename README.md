@@ -37,51 +37,26 @@ Bio × Engineering track).
 
 ```mermaid
 flowchart TB
-    subgraph UI["Browser — Role Dashboards"]
-        MO["Medical Officer\nintake · seal · handover"]
-        PO["Police\nreceive · verify · transfer"]
-        FS["Forensic Lab\ntimeline · verify chain · audit"]
-    end
+    Doctor["Doctor's screen"] --> Ledger
+    Police["Police's screen"] --> Ledger
+    Lab["Lab's screen"] --> Ledger
 
-    subgraph ENGINE["Client Engine (runs in the browser)"]
-        STORE["Custody store\nlocalStorage-backed"]
-        CHAIN["Hash-chain engine\nSHA-256 + HMAC, Web Crypto"]
-        RULES["Anomaly rules engine"]
-    end
+    Ledger["Evidence Ledger\n(keeps records + checks them for tampering)"] --> Watch["Watchdog\n(flags anything suspicious)"]
 
-    subgraph EDGE["Edge — Access Control"]
-        MW["middleware.ts\nverifies session + role on every request"]
-    end
-
-    subgraph API["Server Route Handlers"]
-        LOGIN["/api/auth/login"]
-        APPEND["/api/custody/append\nre-checks role before ack"]
-    end
-
-    MO --> STORE
-    PO --> STORE
-    FS --> STORE
-    STORE --> CHAIN
-    CHAIN --> RULES
-
-    Request(["Any page request"]) --> MW
-    MW -->|"role matches"| UI
-    MW -->|"role mismatch / no session"| FORBIDDEN["/403"]
-    UI -->|"sign in"| LOGIN
-    LOGIN -->|"signed cookie"| MW
-    STORE -->|"role-checked write"| APPEND
+    Visitor(["Someone opens the app"]) --> Gate
+    Gate["Security Gate\n(checks: are you logged in, and as the right role?)"]
+    Gate -->|"yes"| Doctor
+    Gate -->|"yes"| Police
+    Gate -->|"yes"| Lab
+    Gate -->|"no"| Blocked["Access denied"]
 ```
 
-> **Jury checkpoint — why no traditional backend?**
-> There's deliberately no database. Every custody record lives in the
-> browser's own hash chain, and the only server-side code that exists is
-> there to enforce *who is allowed to do what* — session verification at
-> the network edge, and a second, independent role check on every write.
-> That means the two things a judge would actually want to inspect —
-> "is the crypto real?" and "is the access control real?" — are both
-> small, readable files (`src/lib/chain.ts`, `src/middleware.ts`), not
-> buried behind infrastructure. The honest tradeoffs of this choice are
-> written up in [`SECURITY.md`](SECURITY.md).
+> **Why no database?** On purpose. Every record lives inside its own
+> tamper-proof fingerprint chain, and the server's only job is to check
+> who's allowed to do what. Nothing important is hidden behind extra
+> infrastructure — it's easy to point at the two files that matter and
+> say "this is the real security." Full honest breakdown in
+> [`SECURITY.md`](SECURITY.md).
 
 ---
 
@@ -89,32 +64,24 @@ flowchart TB
 
 ```mermaid
 sequenceDiagram
-    participant U as User
-    participant B as Browser (client store)
-    participant M as Edge Middleware
-    participant A as /api/auth/login
+    participant You as You
+    participant App as App
+    participant Gate as Security Gate
 
-    U->>B: Open the app
-    B->>B: Hydrate custody data from localStorage (or seed demo cases)
-    U->>B: Click a "Demo login" button
-    B->>A: POST email + password
-    A->>A: Check against seeded accounts
-    A-->>B: Signed, httpOnly session cookie
-    B->>M: Request role dashboard (e.g. /fsl)
-    M->>M: Verify cookie signature and match role to route
-    alt role matches
-        M-->>B: Serve the dashboard
-    else role does not match, or no session
-        M-->>B: Redirect to /login or /403
-    end
+    You->>App: Open the app
+    App->>App: Load the demo data
+    You->>App: Click a demo login button
+    App->>App: Check the email and password
+    App-->>You: Give you a signed pass
+    You->>Gate: Ask to open a dashboard
+    Gate->>Gate: Check the pass and your role
+    Gate-->>You: Let you in — or turn you away
 ```
 
-> **Jury checkpoint — why this matters.** The role check happens at the
-> **routing layer**, before any page component ever runs — not as an
-> `if` statement inside the UI that a user could bypass by editing
-> requests. It's directly demoable: log in as Police, then paste an
-> `/mo/...` URL into the address bar. You get blocked before any Medical
-> Officer content is ever sent to the browser.
+> **Why this matters.** The check happens before a page is even sent to
+> you — not as a rule the page itself enforces, which could be tricked.
+> Try it: log in as Police, then paste a Medical Officer link into the
+> address bar. You're blocked before any of that content ever loads.
 
 ---
 
@@ -122,23 +89,21 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    ACTION["User action\ne.g. 'Seal specimen'"] --> HASH["Hash the event\nSHA-256, chained to the\nprevious event's hash"]
-    HASH --> LOCAL["Commit locally\nvisible in the UI immediately"]
-    LOCAL --> ACK["POST /api/custody/append\nserver re-checks the role"]
-    ACK -->|"online + authorized"| SYNCED["Marked synced"]
-    ACK -->|"offline"| QUEUE["Queued in localStorage"]
-    QUEUE -.->|"connection returns"| ACK
-    SYNCED --> TIMELINE["Custody timeline"]
-    SYNCED --> ANOMALY["Anomaly rules engine"]
-    ANOMALY -->|"rule violated"| FLAG["Flagged on the FSL dashboard"]
+    Step["You do something\n(e.g. 'Seal the specimen')"] --> Seal["It's sealed with a\ntamper-proof fingerprint"]
+    Seal --> Shown["Shown on screen\nright away"]
+    Shown --> Check["Double-checked\nwith the server"]
+    Check -->|"no signal"| Wait["Held until\nyou're back online"]
+    Wait -.-> Check
+    Check --> Saved["Saved for good"]
+    Saved --> Log["Added to the case timeline"]
+    Saved --> Watch["Scanned for anything odd"]
 ```
 
-> **Jury checkpoint — why offline-first.** A hospital basement or a police
-> van doesn't always have signal. Nothing here blocks on the network: the
-> event is hashed and shown to the user instantly, and syncing is a
-> background concern. You can demo this directly — flip "Simulate
-> offline," record a step, watch it queue, flip back online, watch it
-> drain.
+> **Why offline-first.** A hospital basement or a police van doesn't
+> always have signal. Nothing here waits for the network — you see your
+> action instantly, and it quietly syncs whenever a connection shows up.
+> Try it: flip "Simulate offline," record a step, watch it queue, flip
+> back online, watch it sync.
 
 ---
 
@@ -151,15 +116,15 @@ control on that same page to silently alter one historic event, and click
 
 ```mermaid
 flowchart LR
-    T["Dev control mutates\none past event's data\n(hash left unchanged)"] --> V["Verify chain\nrecomputes every hash\nfrom genesis"]
-    V --> B["Mismatch found at\nthe exact tampered event"]
-    B --> S["Case flagged\nINTEGRITY COMPROMISED"]
-    B --> AN["Anomaly raised\nwith the event ID"]
+    Edit["Someone quietly\nedits an old record"] --> Check["Click 'Verify chain'"]
+    Check --> Found["The exact edited\nrecord is caught"]
+    Found --> Mark["Case is marked\nnot trustworthy"]
+    Found --> Alert["An alert is raised"]
 ```
 
-> **Jury checkpoint.** This is the whole pitch in one interaction:
-> protocols describe what *should* happen; this system proves what *did*
-> happen, and names the exact point where a record stops being trustworthy.
+> **This is the whole pitch, in one click.** Protocols describe what
+> *should* happen. This proves what *did* happen — and points at the
+> exact moment it stopped being trustworthy.
 
 ---
 
